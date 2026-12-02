@@ -71,7 +71,7 @@ const questions = [
 
 const initialPropertyValue = ref({})
 
-const openProperty = ({data}) => {
+const openProperty = ({data = {}} = {}) => {
   initialPropertyValue.value = {
     ...data,
     dtmf_delay_seconds: data.dtmf_delay_seconds ?? 0,
@@ -80,11 +80,11 @@ const openProperty = ({data}) => {
   showPropertyModal.value = true
 }
 
-const onSubmitProperty = ({ valid, values }) => {
+const onSubmitProperty = async ({ valid, values }) => {
   if (!valid) return
   try {
-    submitProperty(values)
-    showPropertyModal.value = false
+    const saved = await submitProperty(values)
+    if (saved) showPropertyModal.value = false
   } catch (err) {
     toast.add({
         severity: "error",

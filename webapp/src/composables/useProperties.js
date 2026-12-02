@@ -1,7 +1,7 @@
 import { reactive } from "vue"
 import { auth, db, ref as fbRef, get } from "@/firebase"
 import { useToast } from "primevue"
-import {set, remove} from "firebase/database"
+import {set, update, remove} from "firebase/database"
 import { phoneToNumber, formatPhoneNumber } from "@/services/formats"
 
 // Get current authenticated user
@@ -73,9 +73,11 @@ export function useProperties() {
   // Function to submit a new OR updated property to Firebase
   const submitProperty = async (property) => {
     try {
-      await set(getPropertyRef(property.number), property) // Saves property data
+      // Preserve access flags and other fields absent from the edit form.
+      await update(getPropertyRef(property.number), property)
       await set(getPhoneListRef(property.number), user.uid) // Adds to permitted numbers
       await refreshProperties()
+      return true
     } catch (err) {
       toast.add({
         severity: "error",
@@ -83,6 +85,7 @@ export function useProperties() {
         summary: "Failed submitting property",
         life: 3000
       })
+      return false
     }
   }
 
