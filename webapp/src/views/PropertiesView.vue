@@ -45,6 +45,20 @@ const questions = [
     }
   },
 {
+    name: "dtmf_delay_seconds",
+    label: "Wait before dial tone (seconds)",
+    type: "number",
+    schema: z.number().int().min(0).max(5),
+    attributes: { min: 0, max: 5 },
+  },
+{
+    name: "dtmf_repeat_count",
+    label: "Dial tone presses (1 second apart)",
+    type: "number",
+    schema: z.number().int().min(1).max(3),
+    attributes: { min: 1, max: 3 },
+  },
+{
     name: "number",
     label:"Condo Phone Number",
     type: "mask",
@@ -58,7 +72,11 @@ const questions = [
 const initialPropertyValue = ref({})
 
 const openProperty = ({data}) => {
-  initialPropertyValue.value = {...data}
+  initialPropertyValue.value = {
+    ...data,
+    dtmf_delay_seconds: data.dtmf_delay_seconds ?? 0,
+    dtmf_repeat_count: data.dtmf_repeat_count ?? 1,
+  }
   showPropertyModal.value = true
 }
 

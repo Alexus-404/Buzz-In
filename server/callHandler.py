@@ -18,6 +18,7 @@ import os
 #Dependency Imports
 from twilio.rest import Client
 from twilio.twiml.voice_response import VoiceResponse
+from server.callDiagnostics import call_event, timed_firebase, trace_inbound_call
 
 # Initialize Twilio client with custom authentication key, hidden with env variables
 client = Client(os.getenv('TWILIO_ACCOUNT_SID'), os.getenv('TWILIO_AUTH_TOKEN'))
@@ -42,6 +43,7 @@ def get_incoming_number() -> str:
         raw_number = raw_number[1:]
     return ''.join(filter(str.isdigit, raw_number))
 
+@trace_inbound_call
 def inbound_call():
     """
     Handles an inbound call:
@@ -57,10 +59,12 @@ def inbound_call():
     # Gets the normalized incoming phone number.
     incoming_number = get_incoming_number()
     if not incoming_number:
+        call_event("call_denied", reason="missing_caller")
         return "Error: Incoming number not provided.", 400
 
     # Retrieves list of permitted numbers in Firebase
-    permitted_numbers = permittedNumbersRef.get() or {}
+    with timed_firebase("permitted_numbers_read"):
+        permitted_numbers = permittedNumbersRef.get() or {}
 
     # Create Twilio VoiceResponse object
     response = VoiceResponse()
@@ -68,6 +72,7 @@ def inbound_call():
     # Rejects call if number is not permitted
 
     if incoming_number not in permitted_numbers:
+        call_event("call_denied", reason="unregistered_caller")
         response.say("You are not a registered property. Rejecting.")
         response.reject(reason="Not permitted.")
         return str(response)
@@ -80,13 +85,16 @@ def inbound_call():
     is_ignore = get_ignore(user_id, incoming_number)
 
     if is_ignore:
+        call_event("access_authorized", reason="ignore_enabled")
         response.say("Access granted.")
         open_door(user_id, incoming_number, response)
     elif check_in:
+        call_event("access_authorized", reason="valid_check_in")
         response.say(f"You are on time, {check_in.get('name', 'user')}.")
         response.say("Access granted.")
         open_door(user_id, incoming_number, response)
     else:
+        call_event("call_denied", reason="no_valid_check_in")
         response.say("You are not on time.")
         response.say("Access not granted.")
 
@@ -105,7 +113,9 @@ def get_check_in(user_id: str, incoming_number: str):
     - The check-in time is within the defined GRACE_TIME window.
     """
     now = datetime.now(tz)
-    check_ins = db.reference(f"/users/{user_id}/CheckIns").get() or {}
+    with timed_firebase("check_ins_read"):
+        check_ins = db.reference(f"/users/{user_id}/CheckIns").get() or {}
+    call_event("check_ins_loaded", count=len(check_ins))
 
     for check_in in check_ins.values():
         # Convert timestamp from millis to seconds.
@@ -120,7 +130,8 @@ def get_check_in(user_id: str, incoming_number: str):
     return None
 
 def get_ignore(user_id: str, incoming_number: str):
-    is_ignore = db.reference(f"/users/{user_id}/Properties/{incoming_number}/is_ignore").get() or False
+    with timed_firebase("ignore_read"):
+        is_ignore = db.reference(f"/users/{user_id}/Properties/{incoming_number}/is_ignore").get() or False
     return is_ignore
 
 
@@ -130,14 +141,34 @@ def open_door(user_id: str, incoming_number: str, response: VoiceResponse):
     """
 
     #Get dtmf tone for corresponding property
-    properties = db.reference(f"/users/{user_id}/Properties").get() or {}
+    with timed_firebase("properties_read"):
+        properties = db.reference(f"/users/{user_id}/Properties").get() or {}
     property_data = properties.get(incoming_number)
 
     #If it exists, then play the dtmf and grant access to apartment
     if property_data:
         dtmf_digits = property_data.get("dtmf")
-        if dtmf_digits:
-            response.play(digits=dtmf_digits)
+        # The property form stores a number; zero is a valid door tone.
+        if dtmf_digits or type(dtmf_digits) is int:
+            delay = property_data.get("dtmf_delay_seconds", 0)
+            repeats = property_data.get("dtmf_repeat_count", 1)
+            # Bound configuration from Firebase as well as the property form.
+            if type(delay) is not int or not 0 <= delay <= 5:
+                delay = 0
+            if type(repeats) is not int or not 1 <= repeats <= 3:
+                repeats = 1
+            # Twilio performs these pauses after the existing spoken prompt.
+            # Never sleep in the HTTP handler: it must return TwiML promptly.
+            if delay:
+                response.pause(length=delay)
+            for attempt in range(repeats):
+                if attempt:
+                    response.pause(length=1)
+                response.play(digits=str(dtmf_digits))
+            call_event("dtmf_prepared", digit_count=len(str(dtmf_digits)),
+                       delay_seconds=delay, repeat_count=repeats)
+            return
+    call_event("dtmf_missing", reason="missing_property_or_digits")
 
 def increment_counter(current_value):
     if current_value is None:
@@ -154,10 +185,11 @@ def record_call(user_id: str, incoming_number: str, success: bool):
     # Current timestamp in milliseconds.    
     timestamp_ms = round(datetime.now(tz).timestamp()) * 1000
     call_log_ref = db.reference(f"/users/{user_id}/CallLog/{timestamp_ms}")
-    call_log_ref.set({
-        "caller": incoming_number,
-        "success": success
-    })
+    with timed_firebase("call_log_write"):
+        call_log_ref.set({
+            "caller": incoming_number,
+            "success": success
+        })
     historic_call_count_ref = db.reference(f"/users/{user_id}/HistoricCallCount")
-    historic_call_count_ref.transaction(increment_counter)
-
+    with timed_firebase("call_counter_transaction"):
+        historic_call_count_ref.transaction(increment_counter)
